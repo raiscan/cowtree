@@ -522,7 +522,8 @@ def queue_add() -> None:
     # Never retry outside the queue if admission fails.
     os.environ["_COWTREE_QUEUE_REQUESTED"] = "1"
     os.execv(runner, [
-        runner, "--cores", str(queue_cores()), "--mem", "640M", "--est", "20s",
+        # Allow for Git reading packed objects on a regular checkout too.
+        runner, "--cores", str(queue_cores()), "--mem", "1152M", "--est", "20s",
         "--label", "git cowtree add", "--", sys.executable, __file__, *sys.argv[1:],
     ])
 
