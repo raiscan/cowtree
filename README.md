@@ -41,6 +41,18 @@ clean worktree in the repository from which the command is run; an invalid
 source safely falls back to Git's normal checkout. Successful creation runs
 the repository's `post-checkout` hook with Git-compatible arguments.
 
+On Linux, when [`agent-run`](https://github.com/raiscan/raistack) is on
+`PATH`, both entry points queue the entire add before inspecting worktrees.
+An existing Agent Run job supplies its own lease. A rejected job exits without
+creating a worktree. Other installations can still run Cowtree directly.
+
+Automatic selection checks up to four sources. It prefers a matching commit,
+then the current and main worktrees, then more recent commits. With an
+explicit commit, Cowtree rechecks the source after Git registers the target.
+If you omit the commit, automatic selection waits for Git to infer the branch.
+With no clean candidate it uses Git's regular checkout. Use `--from` to pin
+a source.
+
 The underlying helper can also be run directly:
 
 ```sh

@@ -13,7 +13,8 @@ worktree index, and checks out everything that cannot be safely shared.
 
 1. Confirm the repository and target path. The target must not already exist.
 2. Prefer a clean existing worktree as the source. Pass it with `--from` when
-   the choice matters; otherwise the helper chooses a clean nearby worktree.
+   the choice matters. Automatic selection checks up to four candidates and
+   falls back to a regular checkout if none is clean.
 3. Put the skill's `bin` directory on `PATH` and use `git cowtree`, or invoke
    the helper directly. Provide `--from` when the source matters:
 
@@ -27,6 +28,9 @@ worktree index, and checks out everything that cannot be safely shared.
    `--force`, `-B`, `--lock --reason`, and `--orphan`; use ordinary
    `git worktree add` for maintenance commands. Omit the commit to preserve
    Git's native branch/default behavior.
+   On Linux with `agent-run` on `PATH`, both entry points automatically queue
+   the add or use an enclosing job's lease. Let the queue finish. If admission
+   fails, resolve the queue error before retrying.
 4. Verify `git -C /path/to/new-worktree status --short` is empty and inspect
    the helper's report. `fallback=no` means reflinks were used; `fallback=yes`
    means the helper deliberately completed a normal checkout for correctness.
