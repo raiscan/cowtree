@@ -152,6 +152,22 @@ test_omitted_commit_preserves_native_branch_default() {
   run_helper "$source" add --from "$source" "$target" >/dev/null
   [[ $(git -C "$target" branch --show-current) == feature ]] || fail 'omitted commit did not create the native default branch'
   assert_clean "$target"
+
+  # Git can infer an existing branch at a different commit from the basename.
+  git -C "$target" commit --allow-empty -qm ahead
+  git -C "$target" branch topic
+  # A dirty set of sources at HEAD must not hide the clean inferred match.
+  local i output
+  for i in {1..4}; do
+    git -C "$source" worktree add -q --detach "$root/dirty-$i" HEAD
+    printf 'dirty\n' >"$root/dirty-$i/file.txt"
+  done
+  printf 'dirty\n' >"$source/file.txt"
+  output=$(run_helper "$source" add --verbose "$root/topic")
+  [[ $(git -C "$root/topic" branch --show-current) == topic ]] || fail 'did not infer the existing branch'
+  assert_contains "source=$target" "$output"
+  assert_contains 'fallback=no' "$output"
+  assert_clean "$root/topic"
 }
 
 test_native_creation_flags_are_forwarded() {
@@ -302,7 +318,7 @@ test_exact_matching_worktree_beats_current_worktree() {
   new_repo "$source"
   printf 'old\n' >"$source/file.txt"
   git -C "$source" add .
-  git -C "$source" commit -q -m old
+  GIT_COMMITTER_DATE="2001-01-01T00:00:00Z" git -C "$source" commit -q -m old
   git -C "$source" worktree add -q "$exact" HEAD
   printf 'new\n' >"$source/file.txt"
   git -C "$source" commit -qam new
@@ -311,6 +327,14 @@ test_exact_matching_worktree_beats_current_worktree() {
   output=$(run_helper "$source" add --verbose "$target" HEAD~1)
   assert_contains "source=$exact" "$output"
   assert_clean "$target"
+
+  # A nested destination excludes the invoking worktree. With no exact
+  # match, prefer a recent source over the first path alphabetically.
+  git -C "$source" worktree add -q --detach "$root/z-recent" HEAD
+  git -C "$source" commit --allow-empty -qm target
+  output=$(run_helper "$source" add --verbose --detach "$source/nested" HEAD)
+  assert_contains "source=$root/z-recent" "$output"
+  assert_clean "$source/nested"
 }
 
 test_copy_failure_stops_before_retrying_every_file() {
@@ -344,6 +368,8 @@ def fail_copy(source_path, target_path, source_stat, target_mode):
         handle.write(str(source_path) + "\n")
     raise module.CowError("simulated unsupported reflink")
 
+# Keep this in-process fault injection in the same interpreter.
+module.queue_add = lambda: None
 module.copy_reflink = fail_copy
 sys.argv = [script, "add", "--from", source, "--verbose", target, "HEAD"]
 raise SystemExit(module.main())
@@ -377,6 +403,76 @@ test_sha256_and_unusual_paths() {
   assert_clean "$target"
 }
 
+test_linux_add_uses_one_queue_lease() {
+  [[ $(uname -s) == Linux ]] || return 0
+  local root source
+  root=$(mktemp -d)
+  trap 'rm -rf "$root"' RETURN
+  source=$root/source
+  new_repo "$source"
+  printf 'queued\n' >"$source/file"
+  git -C "$source" add file
+  git -C "$source" commit -qm initial
+  cat >"$root/agent-run" <<'RUNNER'
+#!/usr/bin/env bash
+set -eu
+echo "$*" >>"$QUEUE_LOG"
+[[ ! -e "$GIT_TRACE" ]] || ! grep -qE 'git (worktree list|status|worktree add)' "$GIT_TRACE" || exit 32
+[[ -z ${AGENT_RUN_LEASE_FD:-} ]] || exit 33
+[[ -z ${REJECT:-} ]] || exit 34
+while [[ $1 != -- ]]; do shift; done
+shift
+exec 9>>"$QUEUE_LOG"
+export AGENT_RUN_LEASE_FD=9
+exec "$@"
+RUNNER
+  chmod +x "$root/agent-run"
+  (
+    cd "$source"
+    unset AGENT_RUN_LEASE_FD
+    export PATH="$root:$BIN:$PATH" QUEUE_LOG="$root/queue"
+    GIT_TRACE="$root/trace" git cowtree add --detach "$root/with spaces" HEAD >/dev/null
+    [[ -f "$QUEUE_LOG" && $(wc -l <"$QUEUE_LOG") == 1 ]] || fail 'add must acquire one lease before inspecting sources'
+    assert_clean "$root/with spaces"
+    # An enclosing agent-run already owns the budget, including for the Python entry point.
+    AGENT_RUN_LEASE_FD=9 python3 "$SCRIPT" add --from "$source" --detach "$root/nested" HEAD 9>>"$QUEUE_LOG" >/dev/null
+    [[ $(wc -l <"$QUEUE_LOG") == 1 ]] || fail 'nested add tried to queue a second time'
+    local rc=0
+    REJECT=1 GIT_TRACE="$root/denied-trace" python3 "$SCRIPT" add --no-checkout "$root/denied" HEAD || rc=$?
+    [[ $rc == 34 && ! -e "$root/denied" ]] || fail 'queue rejection must prevent even a normal checkout'
+  )
+}
+
+test_automatic_source_probes_are_bounded() {
+  local root source trace i checks
+  root=$(mktemp -d)
+  trap 'rm -rf "$root"' RETURN
+  source=$root/source
+  trace=$root/trace
+  new_repo "$source"
+  printf 'committed\n' >"$source/file"
+  git -C "$source" add file
+  git -C "$source" commit -qm initial
+  for i in {1..10}; do
+    git -C "$source" worktree add -q --detach "$root/other-$i" HEAD
+    printf 'dirty\n' >"$root/other-$i/file"
+  done
+  GIT_TRACE="$trace" run_helper "$source" add --detach "$root/clean" HEAD >/dev/null
+  checks=$(grep -c -- '--ignore-submodules=none' "$trace" || true)
+  [[ $checks == 2 ]] || fail "expected to validate just the chosen source twice, got $checks checks"
+  [[ $(grep -c 'git worktree list' "$trace") == 1 ]] || fail 'listed every worktree again after registration'
+  assert_clean "$root/clean"
+  printf 'dirty\n' >"$source/file"
+  printf 'dirty\n' >"$root/clean/file"
+  GIT_TRACE="$root/all-dirty" run_helper "$source" add --detach "$root/fallback" HEAD >/dev/null
+  checks=$(grep -c -- '--ignore-submodules=none' "$root/all-dirty" || true)
+  [[ $checks -le 4 ]] || fail "searched $checks dirty worktrees"
+  assert_clean "$root/fallback"
+  [[ $(cat "$root/fallback/file") == committed ]] || fail 'fallback copied dirty content'
+}
+
+test_linux_add_uses_one_queue_lease
+test_automatic_source_probes_are_bounded
 test_same_tree_uses_reflinks
 test_divergent_tree_checks_out_changed_files
 test_dirty_source_falls_back

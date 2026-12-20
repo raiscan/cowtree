@@ -96,7 +96,7 @@ def list_worktrees(repo: Path) -> list[Worktree]:
 
 def is_clean(worktree: Worktree, common_dir: Path) -> bool:
     try:
-        if common_git_dir(worktree.path) != common_dir:
+        if repository_root(worktree.path) != worktree.path or common_git_dir(worktree.path) != common_dir:
             return False
         result = run_git(
             worktree.path,
@@ -121,8 +121,10 @@ def path_is_within(path: Path, parent: Path) -> bool:
         return False
 
 
-def choose_source(repo: Path, requested: str | None, target: Path, common_dir: Path, target_rev: str) -> Worktree | None:
-    worktrees = list_worktrees(repo)
+def choose_source(
+    repo: Path, worktrees: list[Worktree], requested: str | None,
+    target: Path, common_dir: Path, target_rev: str,
+) -> Worktree | None:
     if requested:
         source = Path(requested).expanduser()
         if not source.is_absolute():
@@ -134,33 +136,18 @@ def choose_source(repo: Path, requested: str | None, target: Path, common_dir: P
             return None
         return matches[0] if is_clean(matches[0], common_dir) else None
 
-    cwd_root: Path | None = None
-    try:
-        cwd_root = repository_root(Path.cwd())
-    except (CowError, OSError):
-        pass
-
-    candidates = [worktree for worktree in worktrees if not path_is_within(target, worktree.path)]
-    clean = [worktree for worktree in candidates if is_clean(worktree, common_dir)]
-    if not clean:
-        return None
-
-    def preference(worktree: Worktree) -> tuple[int, int, int, str]:
-        exact = 0 if worktree.head == target_rev else 1
-        try:
-            parts = git_text(repo, ["rev-list", "--left-right", "--count", f"{worktree.head}...{target_rev}"]).split()
-            distance = sum(int(part) for part in parts)
-        except (CowError, ValueError):
-            distance = 1 << 60
-        if cwd_root == worktree.path:
-            priority = 0
-        elif worktree.main:
-            priority = 1
-        else:
-            priority = 2
-        return exact, distance, priority, str(worktree.path)
-
-    return min(clean, key=preference)
+    # A worktree list can contain hundreds of unrelated checkouts. Use one
+    # batch of commit dates as a cheap tie-breaker instead of walking every
+    # pair of histories. Exact matches still win, even on older branches.
+    candidates = [w for w in worktrees if not path_is_within(target, w.path)]
+    heads = "".join(f"{w.head}\n" for w in candidates).encode()
+    recent = run_git(repo, ["rev-list", "--no-walk=sorted", "--stdin"], stdin=heads, check=False)
+    rank = {head: i for i, head in enumerate(recent.stdout.decode().splitlines())}
+    candidates.sort(key=lambda w: (
+        w.head != target_rev, w.path != repo, not w.main, rank.get(w.head, len(rank)),
+    ))
+    # After a few dirty candidates, prefer a normal checkout to more full status scans.
+    return next((w for w in candidates[:4] if is_clean(w, common_dir)), None)
 
 
 def tree_entries(repo: Path, revision: str) -> dict[str, tuple[str, str, str]]:
@@ -390,23 +377,22 @@ def add_worktree(args: argparse.Namespace) -> int:
         print(f"cow-worktree: target already exists: {target}", file=sys.stderr)
         return 2
 
-    if args.orphan or args.no_checkout:
+    if args.orphan or args.no_checkout or not target.parent.exists():
         return normal_add(repo, args, target)
 
     try:
-        target_rev = git_text(repo, ["rev-parse", "--verify", f"{args.commit or 'HEAD'}^{{commit}}"])
+        preflight_rev = git_text(repo, ["rev-parse", "--verify", f"{args.commit or 'HEAD'}^{{commit}}"])
         common_dir = common_git_dir(repo)
-        source = choose_source(repo, args.source, target, common_dir, target_rev)
+        worktrees = list_worktrees(repo)
+        # With no explicit commit Git may infer a branch from the target name.
+        # Save the probe budget for its actual commit, even if HEAD is dirty.
+        source = None
+        if args.commit or args.source:
+            source = choose_source(repo, worktrees, args.source, target, common_dir, preflight_rev)
+            if source is None or source.path.stat().st_dev != target.parent.stat().st_dev:
+                return normal_add(repo, args, target)
     except (CowError, OSError) as error:
         print(f"cow-worktree: {error}; using normal checkout", file=sys.stderr)
-        return normal_add(repo, args, target)
-
-    if source is None or not target.parent.exists():
-        return normal_add(repo, args, target)
-    try:
-        if os.stat(source.path).st_dev != os.stat(target.parent).st_dev:
-            return normal_add(repo, args, target)
-    except OSError:
         return normal_add(repo, args, target)
 
     add_result = run_git(repo, build_git_add_args(args, target, args.commit, no_checkout=True), check=False)
@@ -417,16 +403,19 @@ def add_worktree(args: argparse.Namespace) -> int:
             sys.stderr.buffer.write(add_result.stderr)
         return add_result.returncode
 
+    target_rev = preflight_rev
     try:
         target_rev = git_text(target, ["rev-parse", "--verify", "HEAD^{commit}"])
-        source = choose_source(repo, args.source, target, common_dir, target_rev)
+        if not args.source and (source is None or target_rev != preflight_rev):
+            source = choose_source(repo, worktrees, None, target, common_dir, target_rev)
+        elif not is_clean(source, common_dir):
+            source = None
         if source is None:
-            reset_worktree(target)
-            run_post_checkout(target, target_rev)
-            if args.verbose:
-                print(f"source=none target={target} reflinked=0 fallback=yes reason=no-clean-source")
-            return 0
-        source_tree = tree_entries(repo, source.head)
+            raise CowError("no-clean-source")
+        if source.path.stat().st_dev != target.stat().st_dev:
+            raise CowError("different-filesystems")
+        source_rev = git_text(source.path, ["rev-parse", "--verify", "HEAD^{commit}"])
+        source_tree = tree_entries(repo, source_rev)
         target_tree = tree_entries(target, target_rev)
         candidates = [
             path
@@ -466,7 +455,10 @@ def add_worktree(args: argparse.Namespace) -> int:
                 remove_file(target_path)
                 raise
 
-        workers = min(8, max(4, os.cpu_count() or 4))
+        if os.environ.get("AGENT_RUN_LEASE_FD"):
+            workers = queue_cores()
+        else:
+            workers = min(8, max(4, os.cpu_count() or 4))
         if eligible:
             copied_path, backend = copy_one(eligible[0])
             copied.add(copied_path)
@@ -500,13 +492,39 @@ def add_worktree(args: argparse.Namespace) -> int:
             print(f"cow-worktree: {hook_error}", file=sys.stderr)
             return 1
         if args.verbose:
-            print(f"source={source.path} target={target} reflinked=0 fallback=yes reason={error}")
+            print(f"source={source.path if source else 'none'} target={target} reflinked=0 fallback=yes reason={error}")
         return 0
 
     if args.verbose:
         backend = "+".join(sorted(backends))
         print(f"source={source.path} target={target} reflinked={len(copied)} backend={backend} fallback=no")
     return 0
+
+
+def queue_cores() -> int:
+    # Leave a core free on smaller hosts.
+    return min(3, max(1, (os.cpu_count() or 1) - 1))
+
+
+def queue_add() -> None:
+    if sys.platform != "linux":
+        return
+    requested = os.environ.pop("_COWTREE_QUEUE_REQUESTED", None)
+    if os.environ.get("AGENT_RUN_LEASE_FD"):
+        return
+    if requested:
+        raise SystemExit("cow-worktree: agent-run did not supply a lease")
+
+    runner = shutil.which("agent-run")
+    if runner is None:
+        return
+    # Re-enter the CLI under the lease before any source probes or Git writes.
+    # Never retry outside the queue if admission fails.
+    os.environ["_COWTREE_QUEUE_REQUESTED"] = "1"
+    os.execv(runner, [
+        runner, "--cores", str(queue_cores()), "--mem", "640M", "--est", "20s",
+        "--label", "git cowtree add", "--", sys.executable, __file__, *sys.argv[1:],
+    ])
 
 
 def main() -> int:
@@ -533,6 +551,7 @@ def main() -> int:
     add.add_argument("commit", nargs="?", default=None)
     add.set_defaults(handler=add_worktree)
     args = parser.parse_args()
+    queue_add()
     return args.handler(args)
 
 
